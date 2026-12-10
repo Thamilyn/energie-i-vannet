@@ -1,8 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
+
+String _landscapeLabel(bool isBokmal, bool landscape) => landscape
+    ? (isBokmal ? 'Avslutt liggende visning' : 'Exit landscape')
+    : (isBokmal ? 'Liggende visning' : 'Landscape mode');
 
 class VideoPlayerScreen extends StatefulWidget {
   const VideoPlayerScreen({
@@ -24,6 +29,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   VideoPlayerController? _controller;
   Future<void>? _initialization;
   bool _reportedCompletion = false;
+  bool _landscape = false;
+
+  bool get _supportsOrientationLock =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
 
   bool get _supportsPlayback =>
       kIsWeb ||
@@ -63,68 +74,144 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     widget.onCompleted?.call();
   }
 
+  void _setLandscape(bool enabled) {
+    setState(() => _landscape = enabled);
+    _applyOrientation(enabled);
+  }
+
+  void _applyOrientation(bool landscape) {
+    if (!_supportsOrientationLock) return;
+    unawaited(
+      SystemChrome.setPreferredOrientations(
+        landscape
+            ? const [
+                DeviceOrientation.landscapeLeft,
+                DeviceOrientation.landscapeRight,
+              ]
+            : const [],
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    if (_landscape) _applyOrientation(false);
     _controller?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
-    final isBokmal = Localizations.localeOf(context).languageCode == 'nb';
-    final loadError = isBokmal
-        ? 'Kunne ikke spille av videoen.'
-        : 'Could not play the video.';
-    return Scaffold(
-      appBar: AppBar(title: Text(widget.title)),
-      body: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760),
-          child: ListView(
-            padding: const EdgeInsets.all(16),
-            shrinkWrap: true,
-            children: [
-              if (controller == null)
-                Text(
-                  isBokmal
-                      ? 'Åpne appen i nettleseren for å spille av videoen.'
-                      : 'Open the app in a browser to play this video.',
-                )
-              else
-                FutureBuilder<void>(
-                  future: _initialization,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState != ConnectionState.done) {
-                      return Center(
-                        child: CircularProgressIndicator(
-                          semanticsLabel: isBokmal
-                              ? 'Laster video'
-                              : 'Loading video',
+    return PopScope<void>(
+      canPop: !_landscape,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _landscape) _setLandscape(false);
+      },
+      child: CallbackShortcuts(
+        bindings: {
+          if (_landscape)
+            const SingleActivator(LogicalKeyboardKey.escape): () =>
+                _setLandscape(false),
+        },
+        child: Scaffold(
+          appBar: _landscape ? null : AppBar(title: Text(widget.title)),
+          backgroundColor: _landscape ? Colors.black : null,
+          body: SafeArea(
+            top: _landscape,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final size = constraints.biggest;
+                // Rotate the player itself if the device stays in portrait.
+                final rotate = _landscape && size.height > size.width;
+                final viewportRatio = size.isEmpty
+                    ? null
+                    : (rotate ? size.flipped : size).aspectRatio;
+                return RotatedBox(
+                  quarterTurns: rotate ? 1 : 0,
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: _landscape ? double.infinity : 760,
+                      ),
+                      child: SingleChildScrollView(
+                        physics: _landscape
+                            ? const NeverScrollableScrollPhysics()
+                            : null,
+                        padding: _landscape
+                            ? EdgeInsets.zero
+                            : const EdgeInsets.all(16),
+                        child: _buildVideo(
+                          context,
+                          viewportRatio: _landscape ? viewportRatio : null,
                         ),
-                      );
-                    }
-                    if (snapshot.hasError) return Text(loadError);
-                    return ValueListenableBuilder<VideoPlayerValue>(
-                      valueListenable: controller,
-                      child: VideoPlayer(controller),
-                      builder: (context, value, player) {
-                        if (value.hasError) return Text(loadError);
-                        return _VideoWithControls(
-                          controller: controller,
-                          value: value,
-                          isBokmal: isBokmal,
-                          player: player!,
-                        );
-                      },
-                    );
-                  },
-                ),
-            ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildVideo(BuildContext context, {required double? viewportRatio}) {
+    final controller = _controller;
+    final isBokmal = Localizations.localeOf(context).languageCode == 'nb';
+    if (controller == null) {
+      return Text(
+        isBokmal
+            ? 'Åpne appen i nettleseren for å spille av videoen.'
+            : 'Open the app in a browser to play this video.',
+      );
+    }
+    Widget loadError() {
+      final message = Text(
+        isBokmal
+            ? 'Kunne ikke spille av videoen.'
+            : 'Could not play the video.',
+      );
+      if (!_landscape) return message;
+      return Column(
+        children: [
+          message,
+          TextButton(
+            onPressed: () => _setLandscape(false),
+            child: Text(_landscapeLabel(isBokmal, true)),
+          ),
+        ],
+      );
+    }
+
+    return FutureBuilder<void>(
+      future: _initialization,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return Center(
+            child: CircularProgressIndicator(
+              semanticsLabel: isBokmal ? 'Laster video' : 'Loading video',
+            ),
+          );
+        }
+        if (snapshot.hasError) return loadError();
+        return ValueListenableBuilder<VideoPlayerValue>(
+          valueListenable: controller,
+          child: VideoPlayer(controller),
+          builder: (context, value, player) {
+            if (value.hasError) return loadError();
+            return _VideoWithControls(
+              controller: controller,
+              value: value,
+              isBokmal: isBokmal,
+              player: player!,
+              viewportRatio: viewportRatio,
+              onToggleLandscape: () => _setLandscape(!_landscape),
+            );
+          },
+        );
+      },
     );
   }
 }
@@ -135,12 +222,16 @@ class _VideoWithControls extends StatefulWidget {
     required this.value,
     required this.isBokmal,
     required this.player,
+    required this.viewportRatio,
+    required this.onToggleLandscape,
   });
 
   final VideoPlayerController controller;
   final VideoPlayerValue value;
   final bool isBokmal;
   final Widget player;
+  final double? viewportRatio;
+  final VoidCallback onToggleLandscape;
 
   @override
   State<_VideoWithControls> createState() => _VideoWithControlsState();
@@ -194,9 +285,11 @@ class _VideoWithControlsState extends State<_VideoWithControls> {
 
   @override
   Widget build(BuildContext context) => AspectRatio(
-    aspectRatio: widget.value.aspectRatio,
+    aspectRatio: widget.viewportRatio ?? widget.value.aspectRatio,
     child: ClipRRect(
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(
+        widget.viewportRatio == null ? 12 : 0,
+      ),
       child: Focus(
         onFocusChange: (focused) {
           if (focused) _revealControls();
@@ -219,7 +312,12 @@ class _VideoWithControlsState extends State<_VideoWithControls> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                widget.player,
+                Center(
+                  child: AspectRatio(
+                    aspectRatio: widget.value.aspectRatio,
+                    child: widget.player,
+                  ),
+                ),
                 Positioned(
                   left: 0,
                   right: 0,
@@ -237,6 +335,8 @@ class _VideoWithControlsState extends State<_VideoWithControls> {
                             controller: widget.controller,
                             value: widget.value,
                             isBokmal: widget.isBokmal,
+                            landscape: widget.viewportRatio != null,
+                            onToggleLandscape: widget.onToggleLandscape,
                           ),
                         ),
                       ),
@@ -257,11 +357,15 @@ class _PlaybackControls extends StatelessWidget {
     required this.controller,
     required this.value,
     required this.isBokmal,
+    required this.landscape,
+    required this.onToggleLandscape,
   });
 
   final VideoPlayerController controller;
   final VideoPlayerValue value;
   final bool isBokmal;
+  final bool landscape;
+  final VoidCallback onToggleLandscape;
 
   @override
   Widget build(BuildContext context) {
@@ -319,6 +423,14 @@ class _PlaybackControls extends StatelessWidget {
                   child: Text(
                     '${(value.volume * 100).round()}%',
                     style: Theme.of(context).textTheme.labelMedium,
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: _landscapeLabel(isBokmal, landscape),
+                  onPressed: onToggleLandscape,
+                  icon: Icon(
+                    landscape ? Icons.fullscreen_exit : Icons.fullscreen,
                   ),
                 ),
               ],
